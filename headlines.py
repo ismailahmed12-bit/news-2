@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-World Headlines - pulls world news from several outlets' RSS feeds, merges them,
+World Headlines - pulls world and London news from several outlets' RSS feeds, merges them,
 groups stories that several outlets are covering, and writes one HTML page.
 
 No installs needed: uses only Python's standard library (Python 3.9+).
@@ -26,6 +26,7 @@ from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # 1. SOURCES - edit freely. (name, feed URL, region label)
+#    SOURCES feed the World tab, LONDON_SOURCES feed the London tab.
 # ---------------------------------------------------------------------------
 SOURCES = [
     ("BBC News",        "https://feeds.bbci.co.uk/news/world/rss.xml",            "UK"),
@@ -39,6 +40,15 @@ SOURCES = [
     ("DW",              "https://rss.dw.com/xml/rss-en-world",                    "Europe"),
     ("France 24",       "https://www.france24.com/en/rss",                        "Europe"),
     ("SCMP",            "https://www.scmp.com/rss/91/feed",                       "Asia"),
+]
+
+# London tab
+LONDON_SOURCES = [
+    ("BBC London",       "https://feeds.bbci.co.uk/news/england/london/rss.xml", "London"),
+    ("Evening Standard", "https://www.standard.co.uk/news/london/rss",          "London"),
+    ("MyLondon",         "https://www.mylondon.news/?service=rss",              "London"),
+    ("Guardian London",  "https://www.theguardian.com/uk/london/rss",           "London"),
+    ("Newham Recorder",  "https://www.newhamrecorder.co.uk/news/rss/",          "London"),
 ]
 
 PER_SOURCE_LIMIT = 30          # newest N stories kept from each outlet
@@ -147,15 +157,18 @@ it its this that these those he she they we you i his her their our not no yes w
 may might should over after before amid into about up down out off than then there here more most
 new news says said say live latest update updates what why how who when where which video watch
 analysis opinion explainer know here's heres just now year years day days week first last one two
+world global warns warn warning calls call claims report reports set plans plan back since ahead time
 """.split())
 
 
-def _tokens(title):
+def _tokens(title, names_only=False):
     words = re.findall(r"[A-Za-z][A-Za-z'’\-]+", title)
     out = set()
-    for w in words:
-        w = re.sub(r"['’]s$", "", w.lower()).replace("’", "").replace("'", "")
+    for raw in words:
+        w = re.sub(r"['’]s$", "", raw.lower()).replace("’", "").replace("'", "")
         if len(w) < 3 or w in STOPWORDS:
+            continue
+        if names_only and not raw[0].isupper():
             continue
         out.add(w[:6])          # crude stem: Israel/Israeli, Ukraine/Ukrainian, Russia/Russian match
     return out
@@ -177,6 +190,7 @@ def cluster(items, threshold=0.34, window_hours=36):
     """Group headlines about the same story. Words that are rare across today's
     headlines (names, places) count for more than common ones."""
     toks = [_tokens(i["title"]) for i in items]
+    names = [_tokens(i["title"], names_only=True) for i in items]   # capitalised words: people, places, firms
     df = {}
     for t in toks:
         for w in t:
@@ -204,6 +218,8 @@ def cluster(items, threshold=0.34, window_hours=36):
         for j in range(i + 1, len(items)):
             pi, pj = items[i]["published"], items[j]["published"]
             if pi and pj and abs(pi - pj) > window:
+                continue
+            if not (names[i] & names[j]):      # must share at least one name
                 continue
             if sim(toks[i], toks[j]) >= threshold:
                 parent[find(i)] = find(j)
@@ -255,8 +271,7 @@ def _abs_time(dt):
     return dt.strftime("%d %b %H:%M UTC") if dt else ""
 
 
-def render(items, big, status, generated):
-    ok = [s for s in status if s[1]]
+def render_section(sid, items, big):
     sources = sorted({i["source"] for i in items})
 
     top_html = []
@@ -283,18 +298,39 @@ def render(items, big, status, generated):
             f'<time datetime="{_iso(i["published"])}">{_abs_time(i["published"])}</time></div>'
             f'<a href="{_e(i["link"])}" rel="noopener">{_e(i["title"])}</a>'
             + (f'<p>{_e(i["summary"])}</p>' if i["summary"] else "") + '</li>')
+    if not rows:
+        rows.append('<li class="empty">No headlines could be fetched for this tab.</li>')
 
     chips = '<button class="chip on" data-f="">All</button>' + "".join(
         f'<button class="chip" data-f="{_e(s)}">{_e(s)}</button>' for s in sources)
 
+    return f"""<section class="tab" id="{sid}">
+<h2>Big stories</h2>
+<p class="hint">Stories that two or more outlets are covering, most-covered first.</p>
+{"".join(top_html)}
+<h2>All headlines</h2>
+<div class="tools">
+<div class="chips">{chips}</div>
+<input class="q" type="search" placeholder="Search headlines" aria-label="Search headlines">
+</div>
+<ul class="list">{"".join(rows)}</ul>
+<p class="empty none" hidden>Nothing matches.</p>
+</section>"""
+
+
+def render(sections, status, generated):
+    ok = [s for s in status if s[1]]
+    n_items = sum(len(items) for _, _, items, _ in sections)
+    tabs = "".join(f'<a class="tabbtn" href="#{sid}" data-t="{sid}">{_e(label)}</a>'
+                   for sid, label, _, _ in sections)
+    body = "".join(render_section(sid, items, big) for sid, _, items, big in sections)
     status_html = " · ".join(
         f'<span class="{"ok" if good else "bad"}">{_e(name)}{"" if good else " (unavailable)"}</span>'
         for name, good, _ in status)
-
     return PAGE.format(
         generated_iso=_iso(generated), generated=_abs_time(generated),
-        n_sources=len(ok), n_total=len(status), n_items=len(items),
-        top="".join(top_html), chips=chips, rows="".join(rows), status=status_html)
+        n_sources=len(ok), n_total=len(status), n_items=n_items,
+        tabs=tabs, body=body, status=status_html)
 
 
 PAGE = """<!DOCTYPE html>
@@ -340,6 +376,11 @@ input{{width:100%;font:inherit;font-size:16px;padding:10px 12px;border:1px solid
 .meta{{display:flex;gap:10px;align-items:baseline;margin-bottom:2px}}
 .src{{font-size:13px;font-weight:700;color:var(--red)}}
 .empty{{color:var(--mute)}}
+.tabs{{display:flex;gap:0;margin-top:18px;border-bottom:3px solid var(--ink)}}
+.tabbtn{{flex:1;text-align:center;text-decoration:none;font-weight:800;font-stretch:112%;font-size:18px;padding:12px 0;min-height:44px;color:var(--mute)}}
+.tabbtn.on{{background:var(--ink);color:var(--bg)}}
+.tab[hidden]{{display:none}}
+.tab h2:first-child{{border-top:0;margin-top:14px}}
 footer{{color:var(--mute);font-size:13px;padding:30px 0 50px}}
 footer .bad{{color:var(--red)}}
 @media(max-width:600px){{.big{{grid-template-columns:40px minmax(0,1fr)}}.num{{font-size:32px}}.big li{{flex-direction:column;gap:0}}}}
@@ -350,17 +391,8 @@ footer .bad{{color:var(--red)}}
 <p class="sub">{n_items} stories from {n_sources} of {n_total} outlets · updated <time id="gen" datetime="{generated_iso}">{generated}</time></p>
 </header>
 
-<h2>Big stories</h2>
-<p class="hint">Stories that two or more outlets are covering, most-covered first.</p>
-{top}
-
-<h2>All headlines</h2>
-<div class="tools">
-<div class="chips" id="chips">{chips}</div>
-<input id="q" type="search" placeholder="Search headlines" aria-label="Search headlines">
-</div>
-<ul class="list" id="list">{rows}</ul>
-<p class="empty" id="none" hidden>Nothing matches.</p>
+<nav class="tabs">{tabs}</nav>
+{body}
 
 <footer>Sources: {status}<br>Headlines and summaries belong to each outlet; every link opens the original article.</footer>
 </div>
@@ -370,14 +402,23 @@ const fmt=d=>{{const m=Math.round((Date.now()-d)/60000);if(m<1)return'just now';
 const h=Math.round(m/60);if(h<24)return h+'h ago';return d.toLocaleDateString(undefined,{{day:'numeric',month:'short'}})}};
 for(const t of document.querySelectorAll('time[datetime]')){{const v=t.getAttribute('datetime');if(!v)continue;
 const d=new Date(v);if(!isNaN(d)){{t.textContent=fmt(d);t.title=d.toLocaleString()}}}}
-const rows=[...document.querySelectorAll('.row')],q=document.getElementById('q'),none=document.getElementById('none');
-let src='';
+for(const sec of document.querySelectorAll('.tab')){{
+const rows=[...sec.querySelectorAll('.row')],q=sec.querySelector('.q'),none=sec.querySelector('.none');let src='';
 const apply=()=>{{const s=q.value.trim().toLowerCase();let n=0;
 for(const r of rows){{const show=(!src||r.dataset.src===src)&&(!s||r.dataset.q.includes(s));r.hidden=!show;if(show)n++}}
-none.hidden=n>0}};
-document.getElementById('chips').addEventListener('click',e=>{{const b=e.target.closest('.chip');if(!b)return;
-for(const c of document.querySelectorAll('.chip'))c.classList.toggle('on',c===b);src=b.dataset.f;apply()}});
+none.hidden=n>0||!rows.length}};
+sec.querySelector('.chips').addEventListener('click',e=>{{const b=e.target.closest('.chip');if(!b)return;
+for(const c of sec.querySelectorAll('.chip'))c.classList.toggle('on',c===b);src=b.dataset.f;apply()}});
 q.addEventListener('input',apply);
+}}
+const tabs=[...document.querySelectorAll('.tab')];
+const show=id=>{{if(!tabs.some(t=>t.id===id))id=tabs[0].id;
+for(const t of tabs)t.hidden=t.id!==id;
+for(const b of document.querySelectorAll('.tabbtn'))b.classList.toggle('on',b.dataset.t===id);
+try{{localStorage.setItem('tab',id)}}catch(e){{}}}};
+let start=location.hash.slice(1);if(!start){{try{{start=localStorage.getItem('tab')||''}}catch(e){{}}}}
+show(start);
+window.addEventListener('hashchange',()=>{{show(location.hash.slice(1));scrollTo(0,0)}});
 }}
 </script>
 </body></html>
@@ -387,14 +428,20 @@ q.addEventListener('input',apply);
 # ---------------------------------------------------------------------------
 # 5. MAIN
 # ---------------------------------------------------------------------------
-def build(items, status, hours, now=None):
-    now = now or datetime.now(timezone.utc)
+def prepare(items, hours, now):
     cutoff = now - timedelta(hours=hours)
     items = [dict(i, published=i["published"] or now) for i in items]
     items = [i for i in items if i["published"] >= cutoff]
     items = dedupe(sorted(items, key=lambda i: i["published"], reverse=True))
-    big = top_stories(cluster(items))
-    return render(items, big, status, now), items, big
+    return items, top_stories(cluster(items))
+
+
+def build(world_items, london_items, status, hours, now=None):
+    now = now or datetime.now(timezone.utc)
+    w, wbig = prepare(world_items, hours, now)
+    l, lbig = prepare(london_items, hours, now)
+    sections = [("world", "World", w, wbig), ("london", "London", l, lbig)]
+    return render(sections, status, now), w + l, wbig + lbig
 
 
 def main():
@@ -404,9 +451,11 @@ def main():
     ap.add_argument("--json", help="also save the merged headlines as JSON here")
     args = ap.parse_args()
 
-    print(f"Fetching {len(SOURCES)} feeds…")
-    items, status = fetch_all(SOURCES)
-    page, kept, big = build(items, status, args.hours)
+    print(f"Fetching {len(SOURCES) + len(LONDON_SOURCES)} feeds…")
+    world, status_w = fetch_all(SOURCES)
+    london, status_l = fetch_all(LONDON_SOURCES)
+    status = sorted(status_w + status_l)
+    page, kept, big = build(world, london, status, args.hours)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
